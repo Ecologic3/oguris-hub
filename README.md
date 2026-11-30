@@ -11,10 +11,23 @@ backup, the step counting service and home-screen widget, the poker
 chip engine, both printer transports (BLE and SPP), and the VPN
 switch's foreground service with its WiFi gate and two-phase re-check.
 
-Package: `app.oguri.hub`, version 1.18.1 (versionCode 26), minSdk 29,
+Package: `app.oguri.hub`, version 1.18.2 (versionCode 27), minSdk 29,
 targetSdk 34.
 
 ## Changelog
+
+### 1.18.2
+
+Adam's verdict on the working 1.18.1 automation: the clear
+flow having to open Tailscale is annoying, and Tailscale stays
+in the recents list afterwards. The appearance itself is
+unavoidable (the clear exists only as a UI action), but the
+traces are not: the flow's launch now carries
+EXCLUDE_FROM_RECENTS and NO_HISTORY, so Tailscale never enters
+the recents list from a flow, and the flow ends by backing out
+of Tailscale (up to three throttled backs, home as fallback)
+instead of going home, returning the phone to whatever was in
+front before the flow.
 
 ### 1.18.1
 

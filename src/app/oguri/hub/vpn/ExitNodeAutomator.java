@@ -24,7 +24,14 @@ import java.util.Locale;
  * clearing is only possible in the app's UI, so this service does
  * exactly that one flow and nothing else:
  *
- *   launch Tailscale, open its exit node row, tap "None", go home.
+ *   launch Tailscale, open its exit node row, tap "None", back out.
+ *
+ * The launch carries EXCLUDE_FROM_RECENTS and NO_HISTORY (1.18.2),
+ * so the flow never leaves Tailscale sitting in the recents list,
+ * and the flow ends by backing out of Tailscale rather than going
+ * home, returning the phone to whatever was in front before. The
+ * brief appearance itself cannot be avoided: the clear exists
+ * only as a UI action, so the UI has to render for it to happen.
  *
  * Fail-safe by construction: a tap only ever lands on a node whose
  * own text matched the step's target ("Exit node" row, then "None"
@@ -48,6 +55,7 @@ public class ExitNodeAutomator extends AccessibilityService {
     private static final int STEP_WAIT_MAIN = 1;
     private static final int STEP_WAIT_PICKER = 2;
     private static final int STEP_SETTLE = 3;
+    private static final int STEP_EXIT = 4;
 
     private static final long POLL_MS = 400;
     private static final long FLOW_DEADLINE_MS = 25000;
@@ -68,6 +76,8 @@ public class ExitNodeAutomator extends AccessibilityService {
     // landed 85 s after a manual test clear; Adam's log of
     // 30 Nov 2026, 23:09:18.)
     private boolean clearedLatch = false;
+    private int exitBacks = 0;
+    private long lastBackAt = 0;
     private boolean pendingClear = false;
     private long pendingSince = 0;
     private boolean dumpedThisStep = false;
@@ -207,7 +217,9 @@ public class ExitNodeAutomator extends AccessibilityService {
             log("Tailscale has no launchable activity, clear aborted");
             return;
         }
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                | Intent.FLAG_ACTIVITY_NO_HISTORY);
         try {
             startActivity(launch);
         } catch (Exception e) {
@@ -247,8 +259,12 @@ public class ExitNodeAutomator extends AccessibilityService {
                 } else if (step == STEP_WAIT_PICKER) {
                     stepPicker(root);
                 } else if (step == STEP_SETTLE) {
-                    finishFlow("exit node cleared in the Tailscale UI");
-                    return;
+                    step = STEP_EXIT;
+                    exitBacks = 0;
+                    lastBackAt = 0;
+                    stepExit(root);
+                } else if (step == STEP_EXIT) {
+                    stepExit(root);
                 }
             } finally {
                 root.recycle();
@@ -307,15 +323,46 @@ public class ExitNodeAutomator extends AccessibilityService {
         }
     }
 
-    private void finishFlow(String what) {
+    /**
+     * Leaves Tailscale the way the phone was found (1.18.2): backs
+     * out of it instead of going home, so whatever was in front
+     * before the flow comes back. At most three backs, throttled;
+     * if Tailscale still will not leave, home is the fallback.
+     * Together with the launch flags this leaves no trace of the
+     * flow in the recents list or on the screen.
+     */
+    private void stepExit(AccessibilityNodeInfo root) {
+        String pkg = root.getPackageName() == null
+                ? "" : root.getPackageName().toString();
+        if (!TS_PACKAGE.equals(pkg)) {
+            completeFlow("exit node cleared in the Tailscale UI");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (exitBacks >= 3) {
+            try {
+                performGlobalAction(GLOBAL_ACTION_HOME);
+            } catch (Exception e) {
+                // nothing more to try; completing anyway
+            }
+            completeFlow("exit node cleared in the Tailscale UI");
+            return;
+        }
+        if (now - lastBackAt >= 600) {
+            lastBackAt = now;
+            exitBacks++;
+            try {
+                performGlobalAction(GLOBAL_ACTION_BACK);
+            } catch (Exception e) {
+                // the next poll retries, or the deadline aborts
+            }
+        }
+    }
+
+    private void completeFlow(String what) {
         log(what);
         step = STEP_IDLE;
         clearedLatch = true;
-        try {
-            performGlobalAction(GLOBAL_ACTION_HOME);
-        } catch (Exception e) {
-            // leaving the app in front is harmless
-        }
     }
 
     private void abortFlow(String why) {
