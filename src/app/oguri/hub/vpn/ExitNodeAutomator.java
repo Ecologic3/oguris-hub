@@ -44,8 +44,9 @@ import java.util.Locale;
  *
  * The service is inert outside a requested flow: it keeps no
  * standing watches and acts only when SwitchService asks for a
- * clear on a Home transition (plus the module UI's manual test
- * button, which asks the same way).
+ * clear on a Home transition. (The module UI carried a manual
+ * "Clear exit node now" test button in 1.18 to 1.18.2; Adam had
+ * it removed in 1.18.3 once the automation was proven.)
  */
 public class ExitNodeAutomator extends AccessibilityService {
 

@@ -11,10 +11,17 @@ backup, the step counting service and home-screen widget, the poker
 chip engine, both printer transports (BLE and SPP), and the VPN
 switch's foreground service with its WiFi gate and two-phase re-check.
 
-Package: `app.oguri.hub`, version 1.18.2 (versionCode 27), minSdk 29,
+Package: `app.oguri.hub`, version 1.18.3 (versionCode 28), minSdk 29,
 targetSdk 34.
 
 ## Changelog
+
+### 1.18.3
+
+The manual "Clear exit node now" button is removed from the
+VPN module at Adam's word: it was the 1.18 test handle, and
+with the automation live-proven it has no job left. The
+accessibility setup note and its settings button stay.
 
 ### 1.18.2
 

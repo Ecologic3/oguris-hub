@@ -77,7 +77,6 @@ public class MainActivity extends Activity {
     private TextView noteNoBackgroundLoc;
     private TextView noteNoAccessibility;
     private Button a11ySettingsButton;
-    private Button clearNowButton;
     private TextView logView;
     private Button toggleButton;
     private Button logToggleButton;
@@ -243,29 +242,6 @@ public class MainActivity extends Activity {
         });
         toggleButton.setLayoutParams(lp(14));
         root.addView(toggleButton);
-
-        // Manual clear (Hub 1.18): runs the same accessibility flow
-        // a Home transition runs, on demand. It is the test handle
-        // for the flow and a legitimate override when an arrival was
-        // missed.
-        clearNowButton = makeButton("Clear exit node now",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        boolean asked = ExitNodeAutomator.requestClear(
-                                MainActivity.this);
-                        prefs.addLog(asked
-                                ? "ExitNode: manual clear requested from the module"
-                                : "ExitNode: manual clear failed, accessibility is off");
-                        Toast.makeText(MainActivity.this, asked
-                                ? "Clearing the exit node in Tailscale"
-                                : "Accessibility access is off for the hub",
-                                Toast.LENGTH_SHORT).show();
-                        refresh();
-                    }
-                });
-        clearNowButton.setLayoutParams(lp(10));
-        root.addView(clearNowButton);
 
         // Permissions lived here until 1.4; since 1.5 they are on
         // the hub's shared Permissions screen (hub home, bottom).
