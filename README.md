@@ -11,10 +11,22 @@ backup, the step counting service and home-screen widget, the poker
 chip engine, both printer transports (BLE and SPP), and the VPN
 switch's foreground service with its WiFi gate and two-phase re-check.
 
-Package: `app.oguri.hub`, version 1.18 (versionCode 25), minSdk 29,
+Package: `app.oguri.hub`, version 1.18.1 (versionCode 26), minSdk 29,
 targetSdk 34.
 
 ## Changelog
+
+### 1.18.1
+
+First live test of 1.18 (30 Nov 2026, Adam's log): the Away leg
+set the exit node by broadcast on its own and the manual clear
+worked, but the automatic arrival-home clear was eaten by the
+automator's flat 90 s cooldown, because a manual test clear had
+completed 85 s before the Home transition fired. The cooldown
+is replaced by a latch: a completed clear latches, a recorded
+exit node set (SwitchService's Away fire) releases it, so a
+clear after a genuine set always runs while true duplicates
+still skip.
 
 ### 1.18
 

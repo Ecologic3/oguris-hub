@@ -53,7 +53,6 @@ public class ExitNodeAutomator extends AccessibilityService {
     private static final long FLOW_DEADLINE_MS = 25000;
     private static final long LOCK_RETRY_MS = 30000;
     private static final long LOCK_CAP_MS = 30 * 60 * 1000;
-    private static final long COOLDOWN_MS = 90000;
 
     private static volatile ExitNodeAutomator instance;
 
@@ -61,7 +60,14 @@ public class ExitNodeAutomator extends AccessibilityService {
     private Prefs prefs;
     private int step = STEP_IDLE;
     private long flowStart = 0;
-    private long lastFlowEnd = 0;
+    // Set when a clear flow completes, cleared when SwitchService
+    // records an exit node set (its Away fire). A clear request
+    // while this is set is a duplicate and is skipped; a clear
+    // after a set always runs. (1.18 shipped a flat 90 s cooldown
+    // here instead, which ate a genuine arrival-home clear that
+    // landed 85 s after a manual test clear; Adam's log of
+    // 30 Nov 2026, 23:09:18.)
+    private boolean clearedLatch = false;
     private boolean pendingClear = false;
     private long pendingSince = 0;
     private boolean dumpedThisStep = false;
@@ -82,6 +88,18 @@ public class ExitNodeAutomator extends AccessibilityService {
         }
         a.beginClear();
         return true;
+    }
+
+    /**
+     * Records that the exit node was set again (SwitchService's
+     * Away fire), so the next Home clear is treated as genuine
+     * rather than as a duplicate of the last one.
+     */
+    public static void noteExitNodeSet() {
+        ExitNodeAutomator a = instance;
+        if (a != null) {
+            a.clearedLatch = false;
+        }
     }
 
     @Override
@@ -139,11 +157,11 @@ public class ExitNodeAutomator extends AccessibilityService {
             log("clear requested while a flow is already running, ignored");
             return;
         }
-        long now = System.currentTimeMillis();
-        if (now - lastFlowEnd < COOLDOWN_MS && lastFlowEnd > 0) {
-            log("clear requested again within the cooldown, skipped");
+        if (clearedLatch) {
+            log("clear requested but the exit node is already cleared, skipped");
             return;
         }
+        long now = System.currentTimeMillis();
         if (keyguardLocked()) {
             if (!pendingClear) {
                 pendingClear = true;
@@ -187,7 +205,6 @@ public class ExitNodeAutomator extends AccessibilityService {
         }
         if (launch == null) {
             log("Tailscale has no launchable activity, clear aborted");
-            lastFlowEnd = System.currentTimeMillis();
             return;
         }
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -195,7 +212,6 @@ public class ExitNodeAutomator extends AccessibilityService {
             startActivity(launch);
         } catch (Exception e) {
             log("launching Tailscale failed, clear aborted");
-            lastFlowEnd = System.currentTimeMillis();
             return;
         }
         step = STEP_WAIT_MAIN;
@@ -294,7 +310,7 @@ public class ExitNodeAutomator extends AccessibilityService {
     private void finishFlow(String what) {
         log(what);
         step = STEP_IDLE;
-        lastFlowEnd = System.currentTimeMillis();
+        clearedLatch = true;
         try {
             performGlobalAction(GLOBAL_ACTION_HOME);
         } catch (Exception e) {
@@ -319,7 +335,6 @@ public class ExitNodeAutomator extends AccessibilityService {
             log("aborted (" + why + "), no window to read");
         }
         step = STEP_IDLE;
-        lastFlowEnd = System.currentTimeMillis();
         try {
             performGlobalAction(GLOBAL_ACTION_HOME);
         } catch (Exception e) {

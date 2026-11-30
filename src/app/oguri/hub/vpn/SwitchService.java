@@ -716,6 +716,11 @@ public class SwitchService extends Service {
         } else {
             boolean setSent = sendToTailscale(
                     TS_USE_EXIT_NODE, EXIT_NODE_NAME, true);
+            if (setSent) {
+                // Re-arms the automator's next clear: a Home clear
+                // after a genuine set is never a duplicate.
+                ExitNodeAutomator.noteExitNodeSet();
+            }
             action = "CONNECT sent, exit node set to " + EXIT_NODE_NAME
                     + (setSent ? "" : " (set broadcast failed)");
         }
