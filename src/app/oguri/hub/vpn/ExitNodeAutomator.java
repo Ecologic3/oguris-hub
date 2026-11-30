@@ -1,0 +1,425 @@
+package app.oguri.hub.vpn;
+
+import android.accessibilityservice.AccessibilityService;
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Clears the Tailscale exit node by driving the Tailscale app's own
+ * UI (Hub 1.18). This exists because Tailscale's broadcast surface
+ * cannot clear an exit node: a USE_EXIT_NODE broadcast with no node
+ * named enqueues an upstream WorkManager job that never finishes
+ * and crashes the app at later boots (the poison pill the VPN
+ * Switch has avoided since 1.0 by never using that broadcast).
+ * Setting a node by broadcast is safe and stays in SwitchService;
+ * clearing is only possible in the app's UI, so this service does
+ * exactly that one flow and nothing else:
+ *
+ *   launch Tailscale, open its exit node row, tap "None", go home.
+ *
+ * Fail-safe by construction: a tap only ever lands on a node whose
+ * own text matched the step's target ("Exit node" row, then "None"
+ * in the picker). Any step that cannot find its target before the
+ * deadline aborts the flow, logs every text visible on the last
+ * screen (the repair data if a Tailscale update renames things),
+ * and leaves the phone untouched. While the screen is locked the
+ * flow is deferred and retried until unlock or a 30 minute cap:
+ * arriving home with the phone in a pocket is the normal case.
+ *
+ * The service is inert outside a requested flow: it keeps no
+ * standing watches and acts only when SwitchService asks for a
+ * clear on a Home transition (plus the module UI's manual test
+ * button, which asks the same way).
+ */
+public class ExitNodeAutomator extends AccessibilityService {
+
+    private static final String TS_PACKAGE = "com.tailscale.ipn";
+
+    private static final int STEP_IDLE = 0;
+    private static final int STEP_WAIT_MAIN = 1;
+    private static final int STEP_WAIT_PICKER = 2;
+    private static final int STEP_SETTLE = 3;
+
+    private static final long POLL_MS = 400;
+    private static final long FLOW_DEADLINE_MS = 25000;
+    private static final long LOCK_RETRY_MS = 30000;
+    private static final long LOCK_CAP_MS = 30 * 60 * 1000;
+    private static final long COOLDOWN_MS = 90000;
+
+    private static volatile ExitNodeAutomator instance;
+
+    private Handler handler;
+    private Prefs prefs;
+    private int step = STEP_IDLE;
+    private long flowStart = 0;
+    private long lastFlowEnd = 0;
+    private boolean pendingClear = false;
+    private long pendingSince = 0;
+    private boolean dumpedThisStep = false;
+
+    public static boolean isEnabled() {
+        return instance != null;
+    }
+
+    /**
+     * Asks the automator to clear the exit node. Returns false when
+     * the accessibility service is not enabled, so the caller can
+     * log the one missing grant instead of failing silently.
+     */
+    public static boolean requestClear(Context ctx) {
+        ExitNodeAutomator a = instance;
+        if (a == null) {
+            return false;
+        }
+        a.beginClear();
+        return true;
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        instance = this;
+        handler = new Handler(Looper.getMainLooper());
+        prefs = new Prefs(this);
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        if (instance == this) {
+            instance = null;
+        }
+        step = STEP_IDLE;
+        pendingClear = false;
+        if (handler != null) {
+            handler.removeCallbacks(pollTick);
+            handler.removeCallbacks(lockTick);
+        }
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        // Polling drives the flow; events are not needed.
+    }
+
+    @Override
+    public void onInterrupt() {
+        // Nothing to interrupt: between flows the service is inert.
+    }
+
+    private void log(String line) {
+        if (prefs != null) {
+            prefs.addLog("ExitNode: " + line);
+        }
+    }
+
+    private boolean keyguardLocked() {
+        KeyguardManager km = (KeyguardManager) getSystemService(
+                Context.KEYGUARD_SERVICE);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    private void beginClear() {
+        if (handler == null) {
+            handler = new Handler(Looper.getMainLooper());
+        }
+        if (prefs == null) {
+            prefs = new Prefs(this);
+        }
+        if (step != STEP_IDLE) {
+            log("clear requested while a flow is already running, ignored");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastFlowEnd < COOLDOWN_MS && lastFlowEnd > 0) {
+            log("clear requested again within the cooldown, skipped");
+            return;
+        }
+        if (keyguardLocked()) {
+            if (!pendingClear) {
+                pendingClear = true;
+                pendingSince = now;
+                log("screen locked, clear deferred until unlock");
+                handler.postDelayed(lockTick, LOCK_RETRY_MS);
+            }
+            return;
+        }
+        startFlow();
+    }
+
+    private final Runnable lockTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!pendingClear || step != STEP_IDLE) {
+                pendingClear = false;
+                return;
+            }
+            if (!keyguardLocked()) {
+                pendingClear = false;
+                log("screen unlocked, running the deferred clear");
+                startFlow();
+                return;
+            }
+            if (System.currentTimeMillis() - pendingSince > LOCK_CAP_MS) {
+                pendingClear = false;
+                log("clear stayed locked for 30 minutes, dropped");
+                return;
+            }
+            handler.postDelayed(this, LOCK_RETRY_MS);
+        }
+    };
+
+    private void startFlow() {
+        Intent launch = null;
+        try {
+            launch = getPackageManager().getLaunchIntentForPackage(TS_PACKAGE);
+        } catch (Exception e) {
+            // fall through to the abort below
+        }
+        if (launch == null) {
+            log("Tailscale has no launchable activity, clear aborted");
+            lastFlowEnd = System.currentTimeMillis();
+            return;
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(launch);
+        } catch (Exception e) {
+            log("launching Tailscale failed, clear aborted");
+            lastFlowEnd = System.currentTimeMillis();
+            return;
+        }
+        step = STEP_WAIT_MAIN;
+        dumpedThisStep = false;
+        flowStart = System.currentTimeMillis();
+        log("clear started, Tailscale opened");
+        handler.postDelayed(pollTick, 700);
+    }
+
+    private final Runnable pollTick = new Runnable() {
+        @Override
+        public void run() {
+            if (step == STEP_IDLE) {
+                return;
+            }
+            if (System.currentTimeMillis() - flowStart > FLOW_DEADLINE_MS) {
+                abortFlow("deadline reached");
+                return;
+            }
+            AccessibilityNodeInfo root = null;
+            try {
+                root = getRootInActiveWindow();
+            } catch (Exception e) {
+                // no window yet; keep polling until the deadline
+            }
+            if (root == null) {
+                handler.postDelayed(this, POLL_MS);
+                return;
+            }
+            try {
+                if (step == STEP_WAIT_MAIN) {
+                    stepMain(root);
+                } else if (step == STEP_WAIT_PICKER) {
+                    stepPicker(root);
+                } else if (step == STEP_SETTLE) {
+                    finishFlow("exit node cleared in the Tailscale UI");
+                    return;
+                }
+            } finally {
+                root.recycle();
+            }
+            if (step != STEP_IDLE) {
+                handler.postDelayed(this, POLL_MS);
+            }
+        }
+    };
+
+    /** Main screen: find the exit node row and open the picker. */
+    private void stepMain(AccessibilityNodeInfo root) {
+        if (!TS_PACKAGE.equals(root.getPackageName() == null
+                ? "" : root.getPackageName().toString())) {
+            return; // Tailscale is not in front yet
+        }
+        AccessibilityNodeInfo row = findByText(root, "exit node", true);
+        if (row == null) {
+            // Fallback: the row that shows the current node's name.
+            row = findByText(root, "mnemosyne", true);
+        }
+        if (row != null) {
+            if (click(row)) {
+                log("exit node row tapped, waiting for the picker");
+                step = STEP_WAIT_PICKER;
+                dumpedThisStep = false;
+                return;
+            }
+        }
+        if (!dumpedThisStep) {
+            dumpedThisStep = true;
+            log("main screen texts: " + dumpTexts(root));
+        }
+    }
+
+    /** Picker: find the "None" entry and tap it. */
+    private void stepPicker(AccessibilityNodeInfo root) {
+        if (!TS_PACKAGE.equals(root.getPackageName() == null
+                ? "" : root.getPackageName().toString())) {
+            return;
+        }
+        AccessibilityNodeInfo none = findByText(root, "none", false);
+        if (none == null) {
+            none = findByText(root, "no exit node", true);
+        }
+        if (none != null) {
+            if (click(none)) {
+                log("\"None\" tapped");
+                step = STEP_SETTLE;
+                return;
+            }
+        }
+        if (!dumpedThisStep) {
+            dumpedThisStep = true;
+            log("picker texts: " + dumpTexts(root));
+        }
+    }
+
+    private void finishFlow(String what) {
+        log(what);
+        step = STEP_IDLE;
+        lastFlowEnd = System.currentTimeMillis();
+        try {
+            performGlobalAction(GLOBAL_ACTION_HOME);
+        } catch (Exception e) {
+            // leaving the app in front is harmless
+        }
+    }
+
+    private void abortFlow(String why) {
+        AccessibilityNodeInfo root = null;
+        try {
+            root = getRootInActiveWindow();
+        } catch (Exception e) {
+            // nothing to dump
+        }
+        if (root != null) {
+            try {
+                log("aborted (" + why + "), last screen texts: " + dumpTexts(root));
+            } finally {
+                root.recycle();
+            }
+        } else {
+            log("aborted (" + why + "), no window to read");
+        }
+        step = STEP_IDLE;
+        lastFlowEnd = System.currentTimeMillis();
+        try {
+            performGlobalAction(GLOBAL_ACTION_HOME);
+        } catch (Exception e) {
+            // harmless either way
+        }
+    }
+
+    /**
+     * Finds a node by its visible text. With contains=true the text
+     * only has to contain the needle (case-insensitive); with false
+     * it must equal it. Content descriptions count as text: Compose
+     * surfaces some labels only there.
+     */
+    private AccessibilityNodeInfo findByText(AccessibilityNodeInfo node,
+                                             String needle, boolean contains) {
+        if (node == null) {
+            return null;
+        }
+        String text = nodeText(node);
+        if (text != null) {
+            String t = text.toLowerCase(Locale.US);
+            String n = needle.toLowerCase(Locale.US);
+            if (contains ? t.contains(n) : t.equals(n)) {
+                return node;
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                AccessibilityNodeInfo hit = findByText(child, needle, contains);
+                if (hit != null) {
+                    return hit;
+                }
+                child.recycle();
+            }
+        }
+        return null;
+    }
+
+    private static String nodeText(AccessibilityNodeInfo node) {
+        CharSequence t = node.getText();
+        if (t != null && t.length() > 0) {
+            return t.toString();
+        }
+        CharSequence d = node.getContentDescription();
+        if (d != null && d.length() > 0) {
+            return d.toString();
+        }
+        return null;
+    }
+
+    /** Taps the node or its nearest clickable ancestor. */
+    private boolean click(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo cur = node;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            if (cur.isClickable()) {
+                boolean ok = cur.performAction(
+                        AccessibilityNodeInfo.ACTION_CLICK);
+                if (cur != node) {
+                    cur.recycle();
+                }
+                return ok;
+            }
+            cur = cur.getParent();
+        }
+        return false;
+    }
+
+    /** Every visible text on the screen, joined for the log. */
+    private String dumpTexts(AccessibilityNodeInfo root) {
+        List<String> out = new ArrayList<String>();
+        collectTexts(root, out);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < out.size(); i++) {
+            if (i > 0) {
+                sb.append(" / ");
+            }
+            sb.append(out.get(i));
+            if (sb.length() > 380) {
+                sb.append(" ...");
+                break;
+            }
+        }
+        return sb.length() == 0 ? "(no texts)" : sb.toString();
+    }
+
+    private void collectTexts(AccessibilityNodeInfo node, List<String> out) {
+        if (node == null || out.size() > 40) {
+            return;
+        }
+        String t = nodeText(node);
+        if (t != null) {
+            out.add(t);
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                collectTexts(child, out);
+                child.recycle();
+            }
+        }
+    }
+}

@@ -3,4 +3,5 @@
     <string name="app_name">Oguri\'s Hub</string>
     <string name="steps_app_name">Steps</string>
     <string name="steps_widget_desc">Today\'s step count</string>
+    <string name="vpn_a11y_desc">Clears the Tailscale exit node inside the Tailscale app when you arrive home, so Tailscale itself stays connected permanently. Acts only inside the Tailscale app, only when the VPN Switch asks for a clear.</string>
 </resources>

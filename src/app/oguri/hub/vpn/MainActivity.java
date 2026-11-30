@@ -4,6 +4,7 @@ import app.oguri.hub.R;
 import app.oguri.hub.UiKit;
 
 import android.Manifest;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -21,7 +22,9 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.Gravity;
+import android.view.accessibility.AccessibilityManager;
 import android.view.View;
 import android.widget.Button;
 import android.widget.ImageView;
@@ -72,6 +75,9 @@ public class MainActivity extends Activity {
     private TextView hintUnknown;
     private TextView noteNoTailscale;
     private TextView noteNoBackgroundLoc;
+    private TextView noteNoAccessibility;
+    private Button a11ySettingsButton;
+    private Button clearNowButton;
     private TextView logView;
     private Button toggleButton;
     private Button logToggleButton;
@@ -238,6 +244,29 @@ public class MainActivity extends Activity {
         toggleButton.setLayoutParams(lp(14));
         root.addView(toggleButton);
 
+        // Manual clear (Hub 1.18): runs the same accessibility flow
+        // a Home transition runs, on demand. It is the test handle
+        // for the flow and a legitimate override when an arrival was
+        // missed.
+        clearNowButton = makeButton("Clear exit node now",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        boolean asked = ExitNodeAutomator.requestClear(
+                                MainActivity.this);
+                        prefs.addLog(asked
+                                ? "ExitNode: manual clear requested from the module"
+                                : "ExitNode: manual clear failed, accessibility is off");
+                        Toast.makeText(MainActivity.this, asked
+                                ? "Clearing the exit node in Tailscale"
+                                : "Accessibility access is off for the hub",
+                                Toast.LENGTH_SHORT).show();
+                        refresh();
+                    }
+                });
+        clearNowButton.setLayoutParams(lp(10));
+        root.addView(clearNowButton);
+
         // Permissions lived here until 1.4; since 1.5 they are on
         // the hub's shared Permissions screen (hub home, bottom).
 
@@ -266,6 +295,36 @@ public class MainActivity extends Activity {
                 14, COL_MUTED);
         noteNoBackgroundLoc.setLayoutParams(lp(12));
         root.addView(noteNoBackgroundLoc);
+
+        // Since 1.18: the Home side clears the exit node inside the
+        // Tailscale app, which needs the hub's accessibility access.
+        // Without it Tailscale still stays connected (that part is
+        // broadcasts), but the exit node stays on at home. Shown
+        // only while monitoring is on and the grant is missing.
+        noteNoAccessibility = makeText("Exit node clearing needs the hub's "
+                + "accessibility access: it is how the hub taps None in "
+                + "the Tailscale app when you arrive home. Without it "
+                + "Tailscale stays connected, but the exit node stays "
+                + "on at home too.", 14, COL_MUTED);
+        noteNoAccessibility.setLayoutParams(lp(12));
+        root.addView(noteNoAccessibility);
+
+        a11ySettingsButton = makeButton("Open accessibility settings",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        try {
+                            startActivity(new Intent(
+                                    Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not open accessibility settings",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+        a11ySettingsButton.setLayoutParams(lp(10));
+        root.addView(a11ySettingsButton);
 
         // Event log: hidden until the toggle at the bottom opens it.
         logToggleButton = makeButton("Show log", new View.OnClickListener() {
@@ -337,6 +396,28 @@ public class MainActivity extends Activity {
             }
         }
         refresh();
+    }
+
+    /** True when the hub's exit-node automator is enabled in Android's accessibility settings. */
+    private boolean accessibilityEnabled() {
+        if (ExitNodeAutomator.isEnabled()) {
+            return true;
+        }
+        AccessibilityManager am = (AccessibilityManager) getSystemService(
+                Context.ACCESSIBILITY_SERVICE);
+        if (am == null) {
+            return false;
+        }
+        List<AccessibilityServiceInfo> list = am
+                .getEnabledAccessibilityServiceList(
+                        AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+        for (int i = 0; i < list.size(); i++) {
+            String id = list.get(i).getId();
+            if (id != null && id.contains("app.oguri.hub")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean tailscaleInstalled() {
@@ -527,9 +608,9 @@ public class MainActivity extends Activity {
 
         String state = prefs.getCommandedState();
         if (Prefs.STATE_HOME.equals(state)) {
-            statusState.setText("State: Home (Tailscale off)");
+            statusState.setText("State: Home (exit node off, Tailscale on)");
         } else if (Prefs.STATE_AWAY.equals(state)) {
-            statusState.setText("State: Away (Tailscale on)");
+            statusState.setText("State: Away (exit node mnemosyne)");
         } else {
             statusState.setText("State: not switched yet");
         }
@@ -553,6 +634,9 @@ public class MainActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED;
         noteNoBackgroundLoc.setVisibility(monitoring && fineLoc && !backgroundLoc
                 ? View.VISIBLE : View.GONE);
+        boolean a11yMissing = monitoring && !accessibilityEnabled();
+        noteNoAccessibility.setVisibility(a11yMissing ? View.VISIBLE : View.GONE);
+        a11ySettingsButton.setVisibility(a11yMissing ? View.VISIBLE : View.GONE);
         toggleButton.setText(monitoring
                 ? "Monitoring: on (tap to stop)" : "Monitoring: off (tap to start)");
         if (monitoring) {

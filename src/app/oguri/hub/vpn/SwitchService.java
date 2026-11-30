@@ -20,14 +20,27 @@ import android.os.IBinder;
 import android.os.Looper;
 
 /**
- * Foreground service that watches the connected WiFi network and switches
- * Tailscale off on home networks and on everywhere else.
+ * Foreground service that watches the connected WiFi network and keeps
+ * Tailscale's exit node right for where the phone is (Hub 1.18):
+ * mnemosyne as the exit node everywhere except the home networks,
+ * no exit node on them. Tailscale itself is never switched off: it
+ * stays connected permanently, so mnemosyne stays reachable from
+ * anywhere (Adam's standing spec, restated 30 Nov 2026; the pre-1.18
+ * behaviour, disconnecting Tailscale outright on home networks,
+ * broke exactly that reachability and is gone).
  *
- * Switching uses explicit broadcasts to Tailscale's IPNReceiver:
- *   com.tailscale.ipn.CONNECT_VPN    -> connect
- *   com.tailscale.ipn.DISCONNECT_VPN -> disconnect
- * The USE_EXIT_NODE broadcast is never used (clearing an exit node that way
- * is a documented crash-loop poison pill). The service is fully
+ * The levers are explicit broadcasts to Tailscale's IPNReceiver:
+ *   com.tailscale.ipn.CONNECT_VPN   -> connect (sent on both states:
+ *                                      Tailscale must simply be up)
+ *   com.tailscale.ipn.USE_EXIT_NODE -> set the exit node (Away only;
+ *                                      extra exitNode="mnemosyne",
+ *                                      allowLanAccess=true)
+ * Clearing an exit node has no broadcast: USE_EXIT_NODE with no
+ * node named enqueues an upstream WorkManager job that never
+ * finishes and crashes Tailscale at later boots (the documented
+ * poison pill), so the Home side instead asks ExitNodeAutomator
+ * to clear the node in Tailscale's own UI. DISCONNECT_VPN is
+ * never sent any more. The service is fully
  * event-driven (since 1.5): there is no standing polling loop and no
  * stability delay. Evaluations run on service start, on network callback
  * events and on UI-triggered re-evaluation, and a broadcast is sent only
@@ -118,7 +131,8 @@ public class SwitchService extends Service {
     private static final String TS_PACKAGE = "com.tailscale.ipn";
     private static final String TS_RECEIVER = "com.tailscale.ipn.IPNReceiver";
     private static final String TS_CONNECT = "com.tailscale.ipn.CONNECT_VPN";
-    private static final String TS_DISCONNECT = "com.tailscale.ipn.DISCONNECT_VPN";
+    private static final String TS_USE_EXIT_NODE = "com.tailscale.ipn.USE_EXIT_NODE";
+    private static final String EXIT_NODE_NAME = "mnemosyne";
 
     private static final String SRC_WIFI_CALLBACK = "wifi-callback";
     private static final String SRC_ONESHOT = "oneshot";
@@ -674,26 +688,61 @@ public class SwitchService extends Service {
         }
     }
 
+    /**
+     * Fires a state transition (Hub 1.18 semantics). Both states
+     * first make sure Tailscale is connected: CONNECT revives a
+     * dead client and is a no-op for a running one, and nothing
+     * here ever sends DISCONNECT again. Away then sets mnemosyne
+     * as the exit node by broadcast (a named node is the safe
+     * direction of USE_EXIT_NODE). Home instead asks the
+     * accessibility automator to clear the exit node in
+     * Tailscale's own UI, the only safe clear that exists; when
+     * accessibility is not enabled the miss is logged here and
+     * surfaced in the module UI, not silently dropped.
+     */
     private void fire(String state, NetInfo ni) {
         boolean home = Prefs.STATE_HOME.equals(state);
-        Intent i = new Intent();
-        i.setComponent(new ComponentName(TS_PACKAGE, TS_RECEIVER));
-        i.setAction(home ? TS_DISCONNECT : TS_CONNECT);
-        boolean sent = true;
-        try {
-            sendBroadcast(i);
-        } catch (Exception e) {
-            sent = false;
+        boolean connectSent = sendToTailscale(TS_CONNECT, null, false);
+        String action;
+        if (home) {
+            boolean asked = ExitNodeAutomator.requestClear(this);
+            action = asked
+                    ? "CONNECT sent, exit node clear started"
+                    : "CONNECT sent, exit node clear needs accessibility access";
+            if (!asked) {
+                prefs.addLog("ExitNode: accessibility is off, the exit node "
+                        + "stays on until it is enabled for the hub");
+            }
+        } else {
+            boolean setSent = sendToTailscale(
+                    TS_USE_EXIT_NODE, EXIT_NODE_NAME, true);
+            action = "CONNECT sent, exit node set to " + EXIT_NODE_NAME
+                    + (setSent ? "" : " (set broadcast failed)");
+        }
+        if (!connectSent) {
+            action = action + " (connect broadcast failed)";
         }
         prefs.setCommandedState(state);
-        String action = home ? "DISCONNECT sent to Tailscale" : "CONNECT sent to Tailscale";
-        if (!sent) {
-            action = action + " (broadcast failed)";
-        }
         prefs.setLastAction(action, System.currentTimeMillis());
         prefs.addLog((home ? "HOME" : "AWAY") + " on " + where(ni)
-                + " (via " + ni.ssidSource + ") -> "
-                + (home ? "DISCONNECT" : "CONNECT"));
+                + " (via " + ni.ssidSource + ") -> " + action);
+    }
+
+    private boolean sendToTailscale(String action, String exitNode,
+                                    boolean allowLan) {
+        Intent i = new Intent();
+        i.setComponent(new ComponentName(TS_PACKAGE, TS_RECEIVER));
+        i.setAction(action);
+        if (exitNode != null) {
+            i.putExtra("exitNode", exitNode);
+            i.putExtra("allowLanAccess", allowLan);
+        }
+        try {
+            sendBroadcast(i);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private void createChannel() {
@@ -733,10 +782,10 @@ public class SwitchService extends Service {
         String text;
         if (Prefs.STATE_HOME.equals(state)) {
             title = "VPN Switch \u00B7 Home";
-            text = "Tailscale off \u00B7 " + where(ni);
+            text = "Exit node off \u00B7 " + where(ni);
         } else if (Prefs.STATE_AWAY.equals(state)) {
             title = "VPN Switch \u00B7 Away";
-            text = "Tailscale on \u00B7 " + where(ni);
+            text = "Exit node mnemosyne \u00B7 " + where(ni);
         } else {
             title = "VPN Switch \u00B7 Watching";
             text = where(ni);

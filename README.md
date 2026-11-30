@@ -4,16 +4,42 @@ All five Oguri apps in one: **Alarms, Steps, Chips, Printer and
 VPN Switch**, each ported in full under the hub package
 (`app.oguri.hub.<module>`), behind one dark home screen, plus
 (since 1.8) a **Mnemosyne** module that frames the mnemosyne
-dashboard in a WebView. Every module
+dashboard in a WebView and (since 1.17) a **Notes** module over
+the Memos server. Every module
 keeps 100% of its standalone features: the alarms band sync and sound
 backup, the step counting service and home-screen widget, the poker
 chip engine, both printer transports (BLE and SPP), and the VPN
 switch's foreground service with its WiFi gate and two-phase re-check.
 
-Package: `app.oguri.hub`, version 1.16 (versionCode 17), minSdk 29,
+Package: `app.oguri.hub`, version 1.18 (versionCode 25), minSdk 29,
 targetSdk 34.
 
 ## Changelog
+
+### 1.18
+
+The VPN Switch finally implements the spec Adam has stated all
+along: Tailscale stays connected permanently (so mnemosyne is
+reachable from anywhere), and only the exit node toggles, off on
+the home networks, mnemosyne everywhere else. Every version
+before this one instead disconnected Tailscale outright on
+arrival home (CONNECT_VPN/DISCONNECT_VPN broadcasts), which
+killed the tailnet reachability the spec exists for; the field
+proof landed 30 Nov 2026, when a manual Tailscale enable at home
+worked until the first network change, whereupon the switch
+disconnected it again. The service now sends CONNECT on both
+states and never sends DISCONNECT. Away sets the exit node with
+the USE_EXIT_NODE broadcast (a named node is its safe
+direction). Clearing has no safe broadcast (the unnamed form is
+the documented WorkManager poison pill), so a new accessibility
+service, ExitNodeAutomator, clears the node inside the Tailscale
+app itself: on a Home transition it opens Tailscale, taps the
+exit node row, taps None, and goes home, failing safe (no blind
+taps, every screen's texts logged) if a step cannot find its
+target, and deferring while the screen is locked. The module UI
+gains a manual "Clear exit node now" button running the same
+flow, and a note with a settings shortcut while the
+accessibility grant is missing.
 
 ### 1.16
 
