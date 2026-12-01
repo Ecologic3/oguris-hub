@@ -5,6 +5,7 @@ import app.oguri.hub.UiKit;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.TimePickerDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.Context;
@@ -32,6 +33,7 @@ import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.TimePicker;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -645,13 +647,14 @@ public class MainActivity extends Activity {
     }
 
     private void showTimePicker(final String id) {
-        UiKit.timeDialog(this, "Alarm time",
-                AlarmStore.getHour(this, id), AlarmStore.getMinute(this, id),
-                0xFF2A1065, 0xFF4C1D95, COLOR_TEXT, COLOR_TEXT_DIM,
-                0xFF4C1D95, 0xFF150A2E, COLOR_ACCENT, Color.WHITE,
-                new UiKit.TimeSetListener() {
+        // Adam's scoped exception (1 Dec 2026) to the no-stock-popups
+        // rule: the alarm time is set with the stock clock picker,
+        // restored from the pre-1.17.4 implementation. Every other
+        // popup in the Hub stays a themed UiKit dialog.
+        TimePickerDialog dialog = new TimePickerDialog(this,
+                new TimePickerDialog.OnTimeSetListener() {
                     @Override
-                    public void onTimeSet(int hourOfDay, int minute) {
+                    public void onTimeSet(TimePicker view, int hourOfDay, int minute) {
                         AlarmStore.setTime(MainActivity.this, id, hourOfDay, minute);
                         if (AlarmStore.isEnabled(MainActivity.this, id)) {
                             resendAlarm(id);
@@ -659,7 +662,9 @@ public class MainActivity extends Activity {
                         refreshCard(id);
                         refreshSummary();
                     }
-                });
+                },
+                AlarmStore.getHour(this, id), AlarmStore.getMinute(this, id), true);
+        dialog.show();
     }
 
     /** Re-sends the band state after an enabled alarm's time/days changed. */
