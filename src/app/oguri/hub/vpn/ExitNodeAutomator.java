@@ -24,7 +24,9 @@ import java.util.Locale;
  * clearing is only possible in the app's UI, so this service does
  * exactly that one flow and nothing else:
  *
- *   launch Tailscale, open its exit node row, tap "None", back out.
+ *   launch Tailscale, open its exit node row, tap "None", wait for
+ *   Tailscale to close the picker itself, check the main screen's
+ *   exit node row shows no active node (1.19.1), back out.
  *
  * The launch carries EXCLUDE_FROM_RECENTS and NO_HISTORY (1.18.2),
  * so the flow never leaves Tailscale sitting in the recents list,
@@ -55,13 +57,18 @@ public class ExitNodeAutomator extends AccessibilityService {
     private static final int STEP_IDLE = 0;
     private static final int STEP_WAIT_MAIN = 1;
     private static final int STEP_WAIT_PICKER = 2;
-    private static final int STEP_SETTLE = 3;
+    private static final int STEP_WAIT_RETURN = 3;
     private static final int STEP_EXIT = 4;
 
     private static final long POLL_MS = 400;
     private static final long FLOW_DEADLINE_MS = 25000;
     private static final long LOCK_RETRY_MS = 30000;
     private static final long LOCK_CAP_MS = 30 * 60 * 1000;
+    // 1.19.1: once Tailscale is back on its main screen, how long
+    // the exit node row may keep showing the old node before the
+    // clear counts as failed (the row follows Tailscale's prefs
+    // stream, which can land a moment after the picker closes).
+    private static final long RETURN_SETTLE_MS = 3000;
 
     private static volatile ExitNodeAutomator instance;
 
@@ -82,6 +89,8 @@ public class ExitNodeAutomator extends AccessibilityService {
     private boolean pendingClear = false;
     private long pendingSince = 0;
     private boolean dumpedThisStep = false;
+    private long returnSeenAt = 0;
+    private boolean verified = false;
 
     public static boolean isEnabled() {
         return instance != null;
@@ -259,11 +268,8 @@ public class ExitNodeAutomator extends AccessibilityService {
                     stepMain(root);
                 } else if (step == STEP_WAIT_PICKER) {
                     stepPicker(root);
-                } else if (step == STEP_SETTLE) {
-                    step = STEP_EXIT;
-                    exitBacks = 0;
-                    lastBackAt = 0;
-                    stepExit(root);
+                } else if (step == STEP_WAIT_RETURN) {
+                    stepReturn(root);
                 } else if (step == STEP_EXIT) {
                     stepExit(root);
                 }
@@ -313,8 +319,11 @@ public class ExitNodeAutomator extends AccessibilityService {
         }
         if (none != null) {
             if (click(none)) {
-                log("\"None\" tapped");
-                step = STEP_SETTLE;
+                log("\"None\" tapped, waiting for Tailscale to apply it");
+                step = STEP_WAIT_RETURN;
+                returnSeenAt = 0;
+                verified = false;
+                dumpedThisStep = false;
                 return;
             }
         }
@@ -322,6 +331,51 @@ public class ExitNodeAutomator extends AccessibilityService {
             dumpedThisStep = true;
             log("picker texts: " + dumpTexts(root));
         }
+    }
+
+    /**
+     * Confirms the clear (1.19.1). Tailscale closes the picker by
+     * itself once its prefs edit returns, on success and on failure
+     * alike, so leaving the picker proves nothing; the main screen's
+     * exit node row does. Tailscale 1.104.7 remembers the last node,
+     * so a cleared row reads either "None" (nothing remembered) or
+     * the old node's name with an "Enable" button; an active node
+     * always carries a "Disable" button. Before 1.19.1 the
+     * flow backed out 400 ms after the tap without waiting for the
+     * edit, and logged success whenever Tailscale left the screen.
+     */
+    private void stepReturn(AccessibilityNodeInfo root) {
+        if (!TS_PACKAGE.equals(root.getPackageName() == null
+                ? "" : root.getPackageName().toString())) {
+            step = STEP_IDLE;
+            log("Tailscale closed before the result could be read, "
+                    + "clear NOT confirmed");
+            return;
+        }
+        if (findByText(root, "choose exit node", true) != null) {
+            return; // still the picker: the edit has not returned yet
+        }
+        if (findByText(root, "exit node", true) == null) {
+            return; // main screen not rendered yet
+        }
+        long now = System.currentTimeMillis();
+        if (returnSeenAt == 0) {
+            returnSeenAt = now;
+        }
+        boolean cleared = findByText(root, "disable", false) == null
+                && (findByText(root, "none", false) != null
+                    || findByText(root, "enable", false) != null);
+        if (!cleared && now - returnSeenAt < RETURN_SETTLE_MS) {
+            return;
+        }
+        verified = cleared;
+        if (!cleared) {
+            log("clear NOT applied, main screen texts: " + dumpTexts(root));
+        }
+        step = STEP_EXIT;
+        exitBacks = 0;
+        lastBackAt = 0;
+        stepExit(root);
     }
 
     /**
@@ -336,7 +390,7 @@ public class ExitNodeAutomator extends AccessibilityService {
         String pkg = root.getPackageName() == null
                 ? "" : root.getPackageName().toString();
         if (!TS_PACKAGE.equals(pkg)) {
-            completeFlow("exit node cleared in the Tailscale UI");
+            completeFlow();
             return;
         }
         long now = System.currentTimeMillis();
@@ -346,7 +400,7 @@ public class ExitNodeAutomator extends AccessibilityService {
             } catch (Exception e) {
                 // nothing more to try; completing anyway
             }
-            completeFlow("exit node cleared in the Tailscale UI");
+            completeFlow();
             return;
         }
         if (now - lastBackAt >= 600) {
@@ -360,10 +414,19 @@ public class ExitNodeAutomator extends AccessibilityService {
         }
     }
 
-    private void completeFlow(String what) {
-        log(what);
+    /**
+     * Ends a flow that reached the exit step. Only a verified clear
+     * arms the duplicate latch: after an unverified one the next
+     * clear request runs again instead of being skipped.
+     */
+    private void completeFlow() {
         step = STEP_IDLE;
-        clearedLatch = true;
+        if (verified) {
+            log("exit node cleared, verified in the Tailscale UI");
+            clearedLatch = true;
+        } else {
+            log("left Tailscale, exit node still set");
+        }
     }
 
     private void abortFlow(String why) {

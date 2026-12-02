@@ -40,7 +40,19 @@ import android.os.Looper;
  * finishes and crashes Tailscale at later boots (the documented
  * poison pill), so the Home side instead asks ExitNodeAutomator
  * to clear the node in Tailscale's own UI. DISCONNECT_VPN is
- * never sent any more. The service is fully
+ * never sent any more.
+ *
+ * 1.19.1: on Tailscale 1.104.x EVERY USE_EXIT_NODE job hangs, the
+ * set included (upstream fixed it in 1.106.0, commit eada0d8). The
+ * system stops the hung "set mnemosyne" job and WorkManager re-runs
+ * it later, which re-set the exit node after a Home clear had
+ * already succeeded (seen on Adam's phone 2 Dec 2026: the job
+ * RUNNING at home, 12 job timeouts in 24 h). Home therefore first
+ * sends USE_EXIT_NODE with a name no peer has: it replaces the
+ * stuck unique work and fails at the peer lookup, before the hang,
+ * so nothing is left to re-run. Its failure notice goes to
+ * Tailscale's "VPN status" channel. Once 1.106 is installed, the
+ * empty-name broadcast can replace the UI clear entirely. The service is fully
  * event-driven (since 1.5): there is no standing polling loop and no
  * stability delay. Evaluations run on service start, on network callback
  * events and on UI-triggered re-evaluation, and a broadcast is sent only
@@ -133,6 +145,11 @@ public class SwitchService extends Service {
     private static final String TS_CONNECT = "com.tailscale.ipn.CONNECT_VPN";
     private static final String TS_USE_EXIT_NODE = "com.tailscale.ipn.USE_EXIT_NODE";
     private static final String EXIT_NODE_NAME = "mnemosyne";
+    // 1.19.1: a name no peer has. USE_EXIT_NODE with it replaces the
+    // unique "ipn-use-exit-node" work and fails at the peer lookup,
+    // before the hanging prefs edit, so it ends at once and changes
+    // nothing. See the class comment.
+    private static final String EXIT_NODE_PURGE_NAME = "oguri-hub-no-such-node";
 
     private static final String SRC_WIFI_CALLBACK = "wifi-callback";
     private static final String SRC_ONESHOT = "oneshot";
@@ -693,8 +710,9 @@ public class SwitchService extends Service {
      * first make sure Tailscale is connected: CONNECT revives a
      * dead client and is a no-op for a running one, and nothing
      * here ever sends DISCONNECT again. Away then sets mnemosyne
-     * as the exit node by broadcast (a named node is the safe
-     * direction of USE_EXIT_NODE). Home instead asks the
+     * as the exit node by broadcast (the set applies, but its job
+     * hangs on Tailscale 1.104.x, see the class comment). Home
+     * purges that job first, then asks the
      * accessibility automator to clear the exit node in
      * Tailscale's own UI, the only safe clear that exists; when
      * accessibility is not enabled the miss is logged here and
@@ -705,6 +723,14 @@ public class SwitchService extends Service {
         boolean connectSent = sendToTailscale(TS_CONNECT, null, false);
         String action;
         if (home) {
+            // 1.19.1: purge Tailscale's stuck set job before the
+            // clear, or it re-runs later and sets mnemosyne again.
+            boolean purgeSent = sendToTailscale(
+                    TS_USE_EXIT_NODE, EXIT_NODE_PURGE_NAME, true);
+            if (!purgeSent) {
+                prefs.addLog("ExitNode: purge broadcast failed, a stuck "
+                        + "set job may re-apply " + EXIT_NODE_NAME);
+            }
             boolean asked = ExitNodeAutomator.requestClear(this);
             action = asked
                     ? "CONNECT sent, exit node clear started"
