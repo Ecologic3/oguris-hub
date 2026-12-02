@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Hub 1.19.2: Android backup keeps everything except the Notes
+    prefs (the Memos access token and refresh cookie live there; the
+    notes themselves live on mnemosyne) and the band pairing key.
+    Android 11 and older read this file; data_extraction_rules.xml
+    carries the same rules for Android 12 and newer.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="notes.xml" />
+    <exclude domain="sharedpref" path="alarms_direct_band_state.xml" />
+</full-backup-content>

@@ -172,22 +172,120 @@ public class Prefs {
     //   {"op":"attach","memo":<name or local name>,"file":<path>,
     //    "filename":...,"type":...}
 
+    //
+    // 1.19.2: every read-modify-write of the queue holds QUEUE_LOCK.
+    // Sync used to flush from its own snapshot of the queue on a
+    // background thread and write that snapshot back after each op,
+    // so a memo saved during a sync (easily 12 s while mnemosyne is
+    // unreachable) lost its queued create and stayed local forever.
+    // Sync now takes one op at a time (peekPending) and removes only
+    // that op from the queue as it stands (completeOp/completeCreate).
+    public static final Object QUEUE_LOCK = new Object();
+
     public JSONArray getPending() {
-        try {
-            return new JSONArray(sp.getString("pending", "[]"));
-        } catch (Exception e) {
-            return new JSONArray();
+        synchronized (QUEUE_LOCK) {
+            try {
+                return new JSONArray(sp.getString("pending", "[]"));
+            } catch (Exception e) {
+                return new JSONArray();
+            }
         }
     }
 
     public void savePending(JSONArray ops) {
-        sp.edit().putString("pending", ops.toString()).apply();
+        synchronized (QUEUE_LOCK) {
+            sp.edit().putString("pending", ops.toString()).apply();
+        }
     }
 
     public void enqueue(JSONObject op) {
-        JSONArray ops = getPending();
-        ops.put(op);
-        savePending(ops);
+        synchronized (QUEUE_LOCK) {
+            JSONArray ops = getPending();
+            ops.put(op);
+            savePending(ops);
+        }
+    }
+
+    /**
+     * A copy of the first queued op, or null when the queue is empty.
+     * Null slots are dropped on the way.
+     */
+    public JSONObject peekPending() {
+        synchronized (QUEUE_LOCK) {
+            JSONArray ops = getPending();
+            boolean dropped = false;
+            while (ops.length() > 0 && ops.optJSONObject(0) == null) {
+                ops.remove(0);
+                dropped = true;
+            }
+            if (dropped) {
+                savePending(ops);
+            }
+            if (ops.length() == 0) {
+                return null;
+            }
+            try {
+                return new JSONObject(ops.optJSONObject(0).toString());
+            } catch (Exception e) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Removes a sent op from the queue as it stands now. An op that
+     * changed while it was in flight (an edit merged into a queued
+     * update) no longer matches and stays queued, so the newer
+     * content is sent on the next pass.
+     */
+    public void completeOp(JSONObject sent) {
+        synchronized (QUEUE_LOCK) {
+            JSONArray ops = getPending();
+            String key = sent.toString();
+            for (int i = 0; i < ops.length(); i++) {
+                JSONObject op = ops.optJSONObject(i);
+                if (op != null && key.equals(op.toString())) {
+                    ops.remove(i);
+                    savePending(ops);
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes a landed create and points every later op at the real
+     * name. Any content edited in mid-flight is not lost: the editor
+     * always queues an update for the same memo as well.
+     */
+    public void completeCreate(String local, String realName) {
+        synchronized (QUEUE_LOCK) {
+            JSONArray ops = getPending();
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < ops.length(); i++) {
+                JSONObject op = ops.optJSONObject(i);
+                if (op == null) {
+                    continue;
+                }
+                if ("create".equals(op.optString("op"))
+                        && local.equals(op.optString("local"))) {
+                    continue;
+                }
+                try {
+                    if (realName.length() > 0) {
+                        if (local.equals(op.optString("name"))) {
+                            op.put("name", realName);
+                        }
+                        if (local.equals(op.optString("memo"))) {
+                            op.put("memo", realName);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                kept.put(op);
+            }
+            savePending(kept);
+        }
     }
 
     public boolean hasPendingFor(String name) {

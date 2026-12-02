@@ -31,6 +31,12 @@ public class Queue {
      * second edit before the sync just rewrites the same op.
      */
     public static void enqueueUpdate(Prefs prefs, Memo memo) {
+        synchronized (Prefs.QUEUE_LOCK) {
+            enqueueUpdateLocked(prefs, memo);
+        }
+    }
+
+    private static void enqueueUpdateLocked(Prefs prefs, Memo memo) {
         try {
             JSONArray ops = prefs.getPending();
             for (int i = 0; i < ops.length(); i++) {
@@ -85,6 +91,13 @@ public class Queue {
      * with the latest text.
      */
     public static void rewriteCreateContent(Prefs prefs, String localName, String content) {
+        synchronized (Prefs.QUEUE_LOCK) {
+            rewriteCreateContentLocked(prefs, localName, content);
+        }
+    }
+
+    private static void rewriteCreateContentLocked(Prefs prefs, String localName,
+                                                   String content) {
         try {
             JSONArray ops = prefs.getPending();
             for (int i = 0; i < ops.length(); i++) {
@@ -106,6 +119,12 @@ public class Queue {
      * dropped attach ops so the caller can delete the files.
      */
     public static java.util.List<String> dropOpsFor(Prefs prefs, String name) {
+        synchronized (Prefs.QUEUE_LOCK) {
+            return dropOpsForLocked(prefs, name);
+        }
+    }
+
+    private static java.util.List<String> dropOpsForLocked(Prefs prefs, String name) {
         java.util.List<String> files = new java.util.ArrayList<String>();
         try {
             JSONArray ops = prefs.getPending();

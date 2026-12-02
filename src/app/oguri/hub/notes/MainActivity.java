@@ -839,16 +839,16 @@ public class MainActivity extends Activity {
     /**
      * Flushes the pending queue in order against the server. Stops
      * at the first failure and keeps the rest queued. Returns true
-     * when the queue drained.
+     * when the queue drained. Works one op at a time against the
+     * live queue (1.19.2), so ops queued while it runs are kept.
      */
     private boolean flushPending(String token) {
-        JSONArray ops = prefs.getPending();
-        int i = 0;
-        while (i < ops.length()) {
-            JSONObject op = ops.optJSONObject(i);
+        // Bound on one pass: an op that keeps changing in flight is
+        // resent each time, but never forever.
+        for (int sent = 0; sent < 500; sent++) {
+            JSONObject op = prefs.peekPending();
             if (op == null) {
-                i++;
-                continue;
+                return true;
             }
             try {
                 String kind = op.optString("op");
@@ -859,8 +859,9 @@ public class MainActivity extends Activity {
                     String local = op.optString("local");
                     if (realName.length() > 0 && local.length() > 0) {
                         prefs.renameMemo(local, realName);
-                        rewriteReferences(ops, local, realName);
                     }
+                    prefs.completeCreate(local, realName);
+                    continue;
                 } else if ("update".equals(kind)) {
                     MemosApi.updateMemo(prefs.getServer(), token, op.optString("name"),
                             op.optString("content"), op.optBoolean("pinned"),
@@ -878,33 +879,12 @@ public class MainActivity extends Activity {
                     //noinspection ResultOfMethodCallIgnored
                     f.delete();
                 }
-                ops.remove(i);
-                prefs.savePending(ops);
+                prefs.completeOp(op);
             } catch (Exception e) {
-                prefs.savePending(ops);
                 return false;
             }
         }
-        return true;
-    }
-
-    /** Points later ops at the real name once a queued create lands. */
-    private void rewriteReferences(JSONArray ops, String local, String realName) {
-        for (int i = 0; i < ops.length(); i++) {
-            JSONObject op = ops.optJSONObject(i);
-            if (op == null) {
-                continue;
-            }
-            try {
-                if (local.equals(op.optString("name"))) {
-                    op.put("name", realName);
-                }
-                if (local.equals(op.optString("memo"))) {
-                    op.put("memo", realName);
-                }
-            } catch (Exception ignored) {
-            }
-        }
+        return false;
     }
 
     private byte[] readFile(File f) throws Exception {

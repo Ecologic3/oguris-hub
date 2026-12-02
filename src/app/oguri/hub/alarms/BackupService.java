@@ -195,7 +195,26 @@ public class BackupService extends Service {
         if (intent != null) {
             String id = intent.getStringExtra(BackupScheduler.EXTRA_ALARM_ID);
             if (id != null) {
+                // 1.19.2: a trigger landing inside another alarm's
+                // live window (two alarms under ~6 minutes apart)
+                // used to overwrite mAlarmId: the earlier alarm's
+                // timers were then dropped as stale and only the new
+                // one was re-armed, so the earlier alarm lost its
+                // phone backup on every later day. Close the earlier
+                // window first and re-arm it.
+                if (mWindowLive && !mFinished && mAlarmId != null) {
+                    AlarmStore.setLastBackupOutcome(this, "superseded by "
+                            + AlarmStore.getName(this, id) + " (" + alarmName() + ")");
+                    cancelTimers();
+                    releasePlayer();
+                    BackupScheduler.arm(this, mAlarmId);
+                }
                 mAlarmId = id;
+                // A new window starts clean, also on an instance that
+                // finished a window and was not destroyed yet.
+                mUsed = false;
+                mRinging = false;
+                mFinished = false;
             }
         }
         if (mAlarmId == null) {

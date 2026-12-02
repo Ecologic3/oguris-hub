@@ -2,8 +2,11 @@ package app.oguri.hub.vpn;
 
 import android.accessibilityservice.AccessibilityService;
 import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.accessibility.AccessibilityEvent;
@@ -41,8 +44,13 @@ import java.util.Locale;
  * deadline aborts the flow, logs every text visible on the last
  * screen (the repair data if a Tailscale update renames things),
  * and leaves the phone untouched. While the screen is locked the
- * flow is deferred and retried until unlock or a 30 minute cap:
- * arriving home with the phone in a pocket is the normal case.
+ * flow is deferred until the unlock broadcast (1.19.2; before, a
+ * 30 s keyguard poll that gave up after 30 minutes): arriving home
+ * with the phone in a pocket is the normal case. A flow that aborts
+ * or fails its verification is retried (1.19.2), at most
+ * MAX_ATTEMPTS runs per clear request; before, the switch had
+ * already recorded Home, so a failed clear stayed failed until the
+ * next arrival home.
  *
  * The service is inert outside a requested flow: it keeps no
  * standing watches and acts only when SwitchService asks for a
@@ -62,8 +70,9 @@ public class ExitNodeAutomator extends AccessibilityService {
 
     private static final long POLL_MS = 400;
     private static final long FLOW_DEADLINE_MS = 25000;
-    private static final long LOCK_RETRY_MS = 30000;
-    private static final long LOCK_CAP_MS = 30 * 60 * 1000;
+    // 1.19.2: runs per clear request, and the pause between them.
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long RETRY_DELAY_MS = 3000;
     // 1.19.1: once Tailscale is back on its main screen, how long
     // the exit node row may keep showing the old node before the
     // clear counts as failed (the row follows Tailscale's prefs
@@ -87,7 +96,8 @@ public class ExitNodeAutomator extends AccessibilityService {
     private int exitBacks = 0;
     private long lastBackAt = 0;
     private boolean pendingClear = false;
-    private long pendingSince = 0;
+    private BroadcastReceiver unlockReceiver;
+    private int attempts = 0;
     private boolean dumpedThisStep = false;
     private long returnSeenAt = 0;
     private boolean verified = false;
@@ -119,6 +129,10 @@ public class ExitNodeAutomator extends AccessibilityService {
         ExitNodeAutomator a = instance;
         if (a != null) {
             a.clearedLatch = false;
+            // A clear still waiting for unlock or a retry belongs to
+            // the home visit that just ended; running it now would
+            // clear the exit node away from home.
+            a.cancelPending();
         }
     }
 
@@ -136,10 +150,9 @@ public class ExitNodeAutomator extends AccessibilityService {
             instance = null;
         }
         step = STEP_IDLE;
-        pendingClear = false;
+        cancelPending();
         if (handler != null) {
             handler.removeCallbacks(pollTick);
-            handler.removeCallbacks(lockTick);
         }
         return super.onUnbind(intent);
     }
@@ -181,40 +194,82 @@ public class ExitNodeAutomator extends AccessibilityService {
             log("clear requested but the exit node is already cleared, skipped");
             return;
         }
-        long now = System.currentTimeMillis();
-        if (keyguardLocked()) {
-            if (!pendingClear) {
-                pendingClear = true;
-                pendingSince = now;
-                log("screen locked, clear deferred until unlock");
-                handler.postDelayed(lockTick, LOCK_RETRY_MS);
-            }
+        cancelPending();
+        attempts = 0;
+        tryStart();
+    }
+
+    /** Runs the flow now, or once the phone is next unlocked. */
+    private void tryStart() {
+        if (step != STEP_IDLE) {
             return;
         }
+        if (keyguardLocked()) {
+            deferUntilUnlock();
+            return;
+        }
+        attempts++;
         startFlow();
     }
 
-    private final Runnable lockTick = new Runnable() {
+    private void deferUntilUnlock() {
+        if (pendingClear) {
+            return;
+        }
+        pendingClear = true;
+        log("screen locked, clear deferred until unlock");
+        unlockReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!pendingClear) {
+                    return;
+                }
+                cancelPending();
+                log("screen unlocked, running the deferred clear");
+                tryStart();
+            }
+        };
+        IntentFilter filter = new IntentFilter(Intent.ACTION_USER_PRESENT);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(unlockReceiver, filter);
+        }
+    }
+
+    /** Drops a clear waiting for unlock or for its retry. */
+    private void cancelPending() {
+        pendingClear = false;
+        if (unlockReceiver != null) {
+            try {
+                unregisterReceiver(unlockReceiver);
+            } catch (IllegalArgumentException e) {
+                // already unregistered
+            }
+            unlockReceiver = null;
+        }
+        if (handler != null) {
+            handler.removeCallbacks(retryTick);
+        }
+    }
+
+    private final Runnable retryTick = new Runnable() {
         @Override
         public void run() {
-            if (!pendingClear || step != STEP_IDLE) {
-                pendingClear = false;
-                return;
-            }
-            if (!keyguardLocked()) {
-                pendingClear = false;
-                log("screen unlocked, running the deferred clear");
-                startFlow();
-                return;
-            }
-            if (System.currentTimeMillis() - pendingSince > LOCK_CAP_MS) {
-                pendingClear = false;
-                log("clear stayed locked for 30 minutes, dropped");
-                return;
-            }
-            handler.postDelayed(this, LOCK_RETRY_MS);
+            tryStart();
         }
     };
+
+    /** After a failed or unconfirmed run: try again, up to the cap. */
+    private void retryOrGiveUp() {
+        if (attempts < MAX_ATTEMPTS) {
+            log("retrying the clear (" + (attempts + 1) + "/" + MAX_ATTEMPTS + ")");
+            handler.postDelayed(retryTick, RETRY_DELAY_MS);
+        } else {
+            log("clear failed " + MAX_ATTEMPTS + " times, the exit node stays "
+                    + "on until the next arrival home");
+        }
+    }
 
     private void startFlow() {
         Intent launch = null;
@@ -350,6 +405,7 @@ public class ExitNodeAutomator extends AccessibilityService {
             step = STEP_IDLE;
             log("Tailscale closed before the result could be read, "
                     + "clear NOT confirmed");
+            retryOrGiveUp();
             return;
         }
         if (findByText(root, "choose exit node", true) != null) {
@@ -426,6 +482,7 @@ public class ExitNodeAutomator extends AccessibilityService {
             clearedLatch = true;
         } else {
             log("left Tailscale, exit node still set");
+            retryOrGiveUp();
         }
     }
 
@@ -451,6 +508,7 @@ public class ExitNodeAutomator extends AccessibilityService {
         } catch (Exception e) {
             // harmless either way
         }
+        retryOrGiveUp();
     }
 
     /**

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hub 1.19.2: same exclusions as backup_rules.xml, for Android 12+. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="notes.xml" />
+        <exclude domain="sharedpref" path="alarms_direct_band_state.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="notes.xml" />
+        <exclude domain="sharedpref" path="alarms_direct_band_state.xml" />
+    </device-transfer>
+</data-extraction-rules>
